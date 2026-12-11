@@ -11,6 +11,15 @@ FAIL=0
 CHECKED=0
 ERRORS=()
 WARNINGS=()
+# A factory repo (os/manifest.json declaring repo_kind brain) keeps Infinity factory
+# frontmatter (title, kind) in os/ and in its factory files. The node checks skip those
+# files; the factory validator is the check of record for them.
+FACTORY_MODE=0
+FACTORY_SKIPPED=0
+if [[ -f "$REPO_ROOT/os/manifest.json" ]] &&
+    grep -Eq '"repo_kind"[[:space:]]*:[[:space:]]*"brain"' "$REPO_ROOT/os/manifest.json"; then
+  FACTORY_MODE=1
+fi
 # Bash 3.2 compatibility (stock macOS): no associative arrays anywhere in this
 # script. Knowledge-node metadata lives in three parallel indexed arrays keyed by
 # position, and the link-target sets further down are newline-delimited strings.
@@ -698,13 +707,14 @@ scan_knowledge_links() {
 }
 
 run_python_markdown_scan() {
-  python3 - "$REPO_ROOT" <<'PY'
+  python3 - "$REPO_ROOT" "$FACTORY_MODE" <<'PY'
 import fnmatch
 import os
 import re
 import sys
 
 repo = os.path.abspath(sys.argv[1])
+factory_mode = len(sys.argv) > 2 and sys.argv[2] == "1"
 required_keys = [
     "id:",
     "type:",
@@ -943,6 +953,7 @@ def walk_graph_markdown(root_name):
             yield path, rel
 
 checked = 0
+factory_skipped = 0
 errors = []
 warnings = []
 knowledge_nodes = []
@@ -950,8 +961,15 @@ knowledge_nodes = []
 for path, rel in walk_repo_markdown():
     if is_plumbing(rel):
         continue
-    checked += 1
     fm_text, fm_lines, text = frontmatter_data(path)
+    # Factory repos (os/manifest.json with repo_kind brain): files under os/ and files
+    # carrying Infinity factory frontmatter (kind: and no id:) belong to the factory
+    # validator, not to the vault's node checks.
+    if factory_mode and (rel.startswith("os/") or (
+            fm_text is not None and fm_has_key(fm_lines, "kind:") and not fm_has_key(fm_lines, "id:"))):
+        factory_skipped += 1
+        continue
+    checked += 1
     if fm_text is None:
         errors.append(f"MISSING FRONTMATTER: {rel}")
         continue
@@ -1036,6 +1054,7 @@ for node in knowledge_nodes:
     )
 
 print(f"CHECKED\t{checked}")
+print(f"FACTORY\t{factory_skipped}")
 for warning in warnings:
     print(f"WARNING\t{warning}")
 for error in errors:
@@ -1049,6 +1068,9 @@ if command -v python3 >/dev/null 2>&1; then
     case "$kind" in
       CHECKED)
         CHECKED="$payload"
+        ;;
+      FACTORY)
+        FACTORY_SKIPPED="$payload"
         ;;
       WARNING)
         WARNINGS+=("$payload")
@@ -1070,10 +1092,20 @@ else
       continue
     fi
 
-    CHECKED=$((CHECKED + 1))
     rel="${file#$REPO_ROOT/}"
+    frontmatter_ok=1
+    frontmatter="$(extract_frontmatter "$file")" || frontmatter_ok=0
+    # Factory repos: os/ files and Infinity factory frontmatter (kind: and no id:)
+    # belong to the factory validator (same rule as the python scan above).
+    if [[ $FACTORY_MODE -eq 1 ]] && { [[ "$rel" == os/* ]] || { [[ $frontmatter_ok -eq 1 ]] &&
+        frontmatter_has_key "$frontmatter" "kind:" && ! frontmatter_has_key "$frontmatter" "id:"; }; }; then
+      FACTORY_SKIPPED=$((FACTORY_SKIPPED + 1))
+      continue
+    fi
 
-    if ! frontmatter="$(extract_frontmatter "$file")"; then
+    CHECKED=$((CHECKED + 1))
+
+    if [[ $frontmatter_ok -eq 0 ]]; then
       ERRORS+=("MISSING FRONTMATTER: $rel")
       FAIL=1
       continue
@@ -1416,6 +1448,9 @@ fi
 
 echo
 echo "Checked $CHECKED node files."
+if [[ $FACTORY_MODE -eq 1 ]]; then
+  echo "Factory repo (os/manifest.json): skipped $FACTORY_SKIPPED factory file(s); check them with the factory validator."
+fi
 
 if [[ ${#WARNINGS[@]} -gt 0 ]]; then
   echo
